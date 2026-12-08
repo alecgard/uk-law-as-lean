@@ -413,5 +413,41 @@ class TestDocTitleMap(unittest.TestCase):
             self.assertNotIn('"', m["raw"])
 
 
+class TestTrailingInstrument(unittest.TestCase):
+    """Overseer item 2: a trailing 'of/to <instrument>' after the provision
+    number overrides the default citing document."""
+
+    def test_trailing_full_title_overrides_default_doc(self):
+        # ukpga/2012/5 section-59-5: "section 124A" with the full in-scope
+        # title of ukpga/1992/4 trailing it.
+        text = (
+            "the reference to section 124A of the Social Security "
+            "Contributions and Benefits Act 1992 is repealed"
+        )
+        ms = parse_text_citations(
+            text, doc_id="ukpga/2012/5", unit_id="section-59-5"
+        )
+        self.assertEqual(len(ms), 1)
+        self.assertEqual(
+            ms[0]["targets"], [("ukpga/1992/4", "section-124A")]
+        )
+        self.assertFalse(ms[0]["external"])
+
+    def test_schedule_to_the_act_resolves_via_title_map(self):
+        # uksi/2013/376 regulation-2: "Schedule 14 to the Act".
+        text = "the provisions of Schedule 14 to the Act have effect"
+        ms = parse_text_citations(
+            text,
+            doc_id="uksi/2013/376",
+            unit_id="regulation-2",
+            title_map={"the act": "ukpga/2012/5"},
+        )
+        self.assertEqual(len(ms), 1)
+        self.assertEqual(
+            ms[0]["targets"], [("ukpga/2012/5", "schedule-14")]
+        )
+        self.assertFalse(ms[0]["external"])
+
+
 if __name__ == "__main__":
     unittest.main()
