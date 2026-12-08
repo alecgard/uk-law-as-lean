@@ -45,6 +45,9 @@ PROVISION_TAGS = {
 SKIP_TAGS = {"Commentary"}
 # Numbering is carried in the `number` field, not the text.
 SKIP_TEXT_TAGS = {"Pnumber"}
+# Elements carrying inserted/amended text (Overseer item 5): citations
+# inside are references within amendment instructions, not broken refs.
+AMENDMENT_TAGS = {"BlockAmendment", "InlineAmendment"}
 
 _WS_RE = re.compile(r"\s+")
 
@@ -53,26 +56,33 @@ def _normalize(text: str) -> str:
     return _WS_RE.sub(" ", text).strip()
 
 
-def _collect_text(el: etree._Element) -> str:
-    """Operative text of el's subtree, excluding nested provisions and notes."""
-    parts: list[str] = []
+def _collect_text(
+    el: etree._Element, amendment_spans: list | None = None
+) -> str:
+    """Operative text of el's subtree, excluding nested provisions and notes.
+
+    When amendment_spans is a list, it receives [start, end] offsets (in the
+    returned text) of every run of <BlockAmendment> content: inserted or
+    amended text is not current operative text, so citations inside it must
+    not be counted against the revised statute (Overseer item 5)."""
+    parts: list[tuple[str, bool]] = []
     seen_tabular: set[str] = set()
 
-    def walk(node: etree._Element) -> None:
+    def walk(node: etree._Element, amend: bool = False) -> None:
         for child in node:
             if not isinstance(child.tag, str):
                 # comment / processing instruction: keep its tail only
                 if child.tail:
-                    parts.append(child.tail)
+                    parts.append((child.tail, amend))
                 continue
             tag = etree.QName(child).localname
             if tag in SKIP_TAGS or child.tag.startswith(f"{{{METADATA_NS}}}"):
                 if child.tail:
-                    parts.append(child.tail)
+                    parts.append((child.tail, amend))
                 continue
             if tag in SKIP_TEXT_TAGS:
                 if child.tail:
-                    parts.append(child.tail)
+                    parts.append((child.tail, amend))
                 continue
             if tag == "Tabular":
                 # A provision may carry several <Tabular> children; some XML
@@ -82,27 +92,55 @@ def _collect_text(el: etree._Element) -> str:
                 ttext = _normalize("".join(child.itertext()))
                 if ttext in seen_tabular:
                     if child.tail:
-                        parts.append(child.tail)
+                        parts.append((child.tail, amend))
                     continue
                 seen_tabular.add(ttext)
             if tag in PROVISION_TAGS and child.get("id"):
                 # nested provision: its text belongs to its own record
                 if child.tail:
-                    parts.append(child.tail)
+                    parts.append((child.tail, amend))
                 continue
             if tag == "Repeal":
                 # repealed text (retained or not) is not current text
                 continue
+            child_amend = amend or tag in AMENDMENT_TAGS
             if child.text:
-                parts.append(child.text)
-            walk(child)
+                parts.append((child.text, child_amend))
+            walk(child, child_amend)
             if child.tail:
-                parts.append(child.tail)
+                # the tail sits after the element: outside any BlockAmendment
+                parts.append((child.tail, amend))
 
     if el.text:
-        parts.append(el.text)
+        parts.append((el.text, False))
     walk(el)
-    return _normalize(" ".join(parts))
+
+    # Normalise each part individually: whitespace collapsing is then
+    # idempotent over the join, so accumulated offsets match the final text
+    # exactly. (Empty parts are dropped — they would create double spaces.)
+    final_parts: list[str] = []
+    offset = 0
+    run_start = -1
+    run_end = -1
+    for ptext, amend in parts:
+        ptext = _normalize(ptext)
+        if not ptext:
+            continue
+        if final_parts:
+            offset += 1  # joining space
+        final_parts.append(ptext)
+        offset += len(ptext)
+        if amend:
+            if run_start < 0:
+                run_start = offset - len(ptext)
+            run_end = offset
+        elif run_start >= 0:
+            if amendment_spans is not None:
+                amendment_spans.append([run_start, run_end])
+            run_start = -1
+    if run_start >= 0 and amendment_spans is not None:
+        amendment_spans.append([run_start, run_end])
+    return " ".join(final_parts)
 
 
 def _collect_citations(el: etree._Element) -> list[etree._Element]:
@@ -307,7 +345,8 @@ def parse_document(
             doc_uri = el.get("DocumentURI") or ""
             prefix = "http://www.legislation.gov.uk/"
             path = doc_uri[len(prefix):] if doc_uri.startswith(prefix) else ""
-            text = _collect_text(el)
+            amendment_spans: list[list[int]] = []
+            text = _collect_text(el, amendment_spans)
             has_repeal = _has_repeal(el)
             # Status is an effective attribute in CLML: a container marked
             # Repealed (e.g. a wholly repealed Part left as dot-stubs)
@@ -347,6 +386,8 @@ def parse_document(
                     "number": _heading(el, tag),
                     "heading": _heading(el, tag),
                     "text": text,
+                    # offsets in `text` of inserted/amended text (BlockAmendment)
+                    "amendment_spans": amendment_spans,
                     "extent": _effective_attr(el, "RestrictExtent")
                     or doc_info["restrict_extent"],
                     "status": status,

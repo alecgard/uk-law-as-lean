@@ -143,6 +143,11 @@ def _build_title_map(doc_id: str, provisions: list[dict]) -> dict[str, str]:
     return tmap
 
 
+def _inside_amendment_text(spans: list, start: int, end: int) -> bool:
+    """True if a mention span lies wholly inside a BlockAmendment run."""
+    return any(start >= s and end <= e for s, e in spans)
+
+
 def _is_derivations_table(rec: dict) -> bool:
     """Editorial tables of derivations, not operative text (Overseer item 6).
 
@@ -396,6 +401,9 @@ def run() -> int:
             ):
                 if _norm_raw(m["raw"]) in structured_raws:
                     continue
+                inside_amend = _inside_amendment_text(
+                    rec.get("amendment_spans", []), m["start"], m["end"]
+                )
                 rec["citations"].append(
                     {
                         "kind": "TextMention",
@@ -405,6 +413,9 @@ def run() -> int:
                         "raw": m["raw"],
                         "external_mention": bool(m.get("external")),
                         "doc_target": m.get("doc_target"),
+                        "inside_amendment_text": inside_amend,
+                        "start": m["start"],
+                        "end": m["end"],
                         "target_uris": [
                             "http://www.legislation.gov.uk/id/"
                             + (
@@ -440,6 +451,11 @@ def run() -> int:
                     # plain-text mention: targets come from the parser;
                     # classify each like structured citations
                     cite["resolved"] = None
+                    if cite.get("doc_target"):
+                        # standalone in-scope statute title: a mention of
+                        # the whole document, not a provision citation
+                        stats["doc_mention"] += 1
+                        continue
                     for u in cite["target_uris"]:
                         target = uri_map.get(u)
                         if target is not None:
@@ -478,6 +494,11 @@ def run() -> int:
                                 continue
                         # (b) repealed dot-stub ancestor, nearest living
                         # ancestor (fragment resolution), or missing
+                        if cite.get("inside_amendment_text"):
+                            # reference inside inserted/amendment text:
+                            # not a broken reference (Overseer item 5)
+                            stats["mention_in_amendment_text"] += 1
+                            continue
                         _mark_missing_mention(cite, u, rec_by_uri, stats)
                     if not cite["target_uris"]:
                         if cite.get("external_mention"):
@@ -614,6 +635,9 @@ def run() -> int:
     citation_analysis: list[dict] = []
     for rec in all_provisions:
         for cite in rec["citations"]:
+            if cite.get("doc_target"):
+                # doc-level statute-title mention, not a provision citation
+                continue
             entry: dict = {
                 "citing": f"{rec['document']}#{rec['id']}",
                 "document": rec["document"],
@@ -624,6 +648,9 @@ def run() -> int:
                 "via_stub": None,
                 "internal_missing": bool(cite.get("internal_missing")),
                 "external": False,
+                "inside_amendment_text": bool(
+                    cite.get("inside_amendment_text")
+                ),
             }
             if cite["kind"] in ("Reference", "TextMention"):
                 uris = cite.get("target_uris") or []
