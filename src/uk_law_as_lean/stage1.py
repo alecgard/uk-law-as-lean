@@ -12,6 +12,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from .citations import parse_text_citations
 from .download import fetch_doc_xml
 from .feeds import fetch_effects
 from .parse import build_uri_map, parse_document, write_jsonl
@@ -100,6 +101,116 @@ def resolve_reference(doc_id: str, raw: str) -> list[str] | None:
     return list(dict.fromkeys(targets))
 
 
+# "X" means <title> definitions in a document's own text: the shortest title
+# surfaces by which that document refers to an in-scope statute (Overseer
+# item 1). Anchored fullmatch against _TITLE_TO_DOC only, so lists like
+# section 174's ("the Northern Ireland Contributions and Benefits Act") do
+# not produce stray mappings.
+_TITLE_DEF_RE = re.compile(
+    r"[\"“”']\s*(?P<surface>[^\"“”']{2,60}?)\s*[\"“”']"
+    r"\s+means\s+(?P<value>[^;“”'\"]{2,120})",
+)
+
+
+def _build_title_map(doc_id: str, provisions: list[dict]) -> dict[str, str]:
+    from .citations import _TITLE_TO_DOC
+
+    tmap: dict[str, str] = {}
+    for rec in provisions:
+        for m in _TITLE_DEF_RE.finditer(rec["text"]):
+            surface = re.sub(r"\s+", " ", m.group("surface").lower()).strip()
+            if not surface:
+                continue
+            value = re.sub(r"\s+", " ", m.group("value")).strip()
+            if value.lower().startswith("the "):
+                value = value[4:]
+            candidates = [value]
+            # Definitions often name the statute with its year ("the Social
+            # Security Administration Act 1992"); patterns carry no year.
+            without_year = re.sub(r"\s+(?:19|20)\d{2}$", "", value)
+            if without_year != value:
+                candidates.append(without_year)
+            doc = None
+            for cand in candidates:
+                for rx, d in _TITLE_TO_DOC:
+                    if rx.fullmatch(cand):
+                        doc = d
+                        break
+                if doc:
+                    break
+            if doc and surface not in tmap:
+                tmap[surface] = doc
+    return tmap
+
+
+def _is_derivations_table(rec: dict) -> bool:
+    """Editorial tables of derivations, not operative text (Overseer item 6).
+
+    Two exist in scope: ukpga/1992/5#schedule-10-crossheading-...
+    (id marker) and ukpga/1992/4#schedule-14 (text marker). ukpga/2012/5's
+    schedule-14 is a genuine schedule and must not match.
+    """
+    return "table-of-derivations" in rec["id"] or (
+        "TABLE OF DERIVATIONS" in rec["text"][:200]
+    )
+
+
+def _unit_id_of(prov_id: str) -> str | None:
+
+    """Enclosing P1 unit id for a provision id, for relative references.
+
+    'section-19-1-a' -> 'section-19'; 'schedule-4-paragraph-2-a' ->
+    'schedule-4-paragraph-2'; crossheadings and Schedule/Part containers
+    have no unit context -> None.
+    """
+    toks = prov_id.split("-")
+    if toks[0] in ("section", "regulation") and len(toks) >= 2:
+        return "-".join(toks[:2])
+    if (
+        toks[0] == "schedule"
+        and len(toks) >= 4
+        and toks[2] == "paragraph"
+        and toks[3].split(".")[0].isdigit()
+    ):
+        return "-".join(toks[:4])
+    return None
+
+
+def _norm_raw(raw: str) -> str:
+    """Normalise raw citation text for dedupe against structured citations."""
+    return re.sub(r"[\s.]+$", "", raw.strip().lower())
+
+
+def _id_to_path(prov_id: str) -> str:
+    """Convert a provision id like 'section-19-1-a' or
+    'schedule-1-paragraph-2-1' into the legislation.gov.uk URI path form
+    'section/19/1/a', for ids NOT present among parsed provisions (so
+    ancestors of repealed targets can still be walked)."""
+    toks = prov_id.split("-")
+    if toks[0] == "part":
+        return f"part/{toks[1]}"
+    if toks[0] == "schedule":
+        if len(toks) >= 4 and toks[2] == "paragraph":
+            rest = "/".join(toks[3:])
+            return f"schedule/{toks[1]}/paragraph/{rest}"
+        return f"schedule/{toks[1]}"
+    # section / regulation
+    return f"{toks[0]}/{toks[1]}" + ("/" + "/".join(toks[2:]) if len(toks) > 2 else "")
+
+
+def _arabic_to_roman(n: int) -> str:
+    """1 -> I, 3 -> III, 14 -> XIV (Part numbering only)."""
+    vals = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+            (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+            (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
+    out = []
+    for v, s in vals:
+        while n >= v:
+            out.append(s)
+            n -= v
+    return "".join(out)
+
+
 def _classify_missing_target(uri: str, rec_by_uri: dict[str, dict]) -> dict | None:
     """An unresolved in-scope citation URI can still name a real provision
     whose own id was removed when it was spent (e.g. reg 24A(4) cited after
@@ -137,6 +248,77 @@ def _mark_missing(cite: dict, uri: str, rec_by_uri: dict[str, dict], stats: Coun
         stats["internal_missing"] += 1
 
 
+def _nearest_ancestor(uri: str, rec_by_uri: dict[str, dict]) -> dict | None:
+    """Longest existing ancestor of an unresolved citation URI, whatever its
+    status. A plain-text mention like "section 70(5)" often names a
+    sub-element the revised CLML never gave its own id; the citing provision
+    still genuinely refers to the enclosing section, so the mention resolves
+    to that ancestor as a fragment (2026-12-08)."""
+    cur = uri
+    while "/" in cur:
+        parent = cur.rsplit("/", 1)[0]
+        if not parent.startswith(DOC_ID_PREFIXES):
+            return None
+        rec = rec_by_uri.get(parent)
+        if rec is not None:
+            return rec
+        cur = parent
+    return None
+
+
+def _roman_part_uri(uri: str) -> str | None:
+    """'…/part/12' -> '…/part/XII' when the part token is arabic, else None.
+    Some in-scope documents number their Parts in roman numerals; a plain-text
+    mention "Part 12" produces part/12 by the id convention."""
+    m = re.search(r"/part/(\d+)$", uri)
+    if not m:
+        return None
+    return uri[: m.start(1)] + _arabic_to_roman(int(m.group(1)))
+
+
+def _mark_missing_mention(cite: dict, uri: str, rec_by_uri: dict[str, dict],
+                          stats: Counter) -> None:
+    """Record the outcome of an unresolved in-scope plain-text mention URI:
+    repealed dot-stub ancestor -> repealed_target; otherwise nearest existing
+    ancestor -> fragment resolution (the mention names a sub-element the
+    revised CLML never gave its own id, e.g. "section 70(5)"); otherwise
+    internal_missing. Does not clobber a resolved target set by an earlier
+    URI of a multi-target mention."""
+    anc = _classify_missing_target(uri, rec_by_uri)
+    if anc is not None:
+        cite["repealed_target"] = {
+            "document": anc["document"],
+            "id": anc["id"],
+            "spent_note": anc.get("spent_note", ""),
+            "spent_instrument": anc.get("spent_instrument"),
+        }
+        cite.setdefault("target_uri", uri)
+        stats["repealed_target"] += 1
+        stats["mention_repealed_target"] += 1
+        return
+    near = _nearest_ancestor(uri, rec_by_uri)
+    if near is not None:
+        near_uri = f"http://www.legislation.gov.uk/id/{near['path']}"
+        cite.setdefault("uri_resolution", {})[uri] = {
+            "uri": near_uri,
+            "document": near["document"],
+            "id": near["id"],
+            "fragment": uri,
+        }
+        if cite["resolved"] is None:
+            cite["resolved"] = {
+                "document": near["document"],
+                "id": near["id"],
+            }
+            cite["target_uri"] = near_uri
+        stats["mention_fragment"] += 1
+        return
+    cite["internal_missing"] = True
+    cite.setdefault("target_uri", uri)
+    stats["internal_missing"] += 1
+    stats["mention_internal_missing"] += 1
+
+
 def _load_spend() -> dict:
     path = DATA_DIR / "spend.json"
     if path.exists():
@@ -148,6 +330,11 @@ def run() -> int:
     provisions_by_doc: dict[str, list[dict]] = {}
     doc_infos: dict[str, dict] = {}
     effects: list[dict] = []
+    derivations_excluded: list[tuple[str, str, int]] = []
+    # exact provision id -> uri path (plain-text mention targets carry ids
+    # like 'section-19-4'; provision paths are like 'section/19/4').
+    # Falls back to _id_to_path for ids not present among parsed provisions.
+    id_map: dict[str, dict[str, str]] = {}
 
     for doc_id in DOCUMENTS:
         print(f"[stage1] parsing {doc_id} ...", flush=True)
@@ -159,6 +346,7 @@ def run() -> int:
         for rec in provisions:
             rec["citations"] = []
         by_id = {rec["id"]: rec for rec in provisions}
+        id_map[doc_id] = {rec["id"]: rec["path"] for rec in provisions}
         for cite in citations:
             owner = by_id.get(cite["provision_id"])
             if owner is None:
@@ -166,12 +354,76 @@ def run() -> int:
                     f"citation owner {cite['provision_id']!r} not found in {doc_id}"
                 )
             owner["citations"].append(cite)
-        print(f"[stage1]   {len(provisions)} provisions, {len(citations)} citations", flush=True)
+
+        # Overseer item 6: tables of derivations are editorial aids, not
+        # operative text; drop their citations and log the exclusion.
+        for rec in provisions:
+            if _is_derivations_table(rec):
+                derivations_excluded.append(
+                    (doc_id, rec["id"], len(rec["citations"]))
+                )
+                rec["citations"] = []
 
         print(f"[stage1] fetching effects feed for {doc_id} ...", flush=True)
         doc_effects = fetch_effects(doc_id)
         effects.extend(doc_effects)
         print(f"[stage1]   {len(doc_effects)} effects", flush=True)
+
+    for doc, pid, n in derivations_excluded:
+        print(
+            f"[stage1] derivations table excluded: {doc}#{pid} "
+            f"({n} citations dropped)",
+            flush=True,
+        )
+
+    # plain-text citation mentions (2026-12-08): scan each provision's text
+    # for citations the CLML markup does not wrap in elements. Runs after all
+    # documents are parsed so short-title references can resolve across docs.
+    # Deduped against structured citations by normalised raw text.
+    for doc_id in DOCUMENTS:
+        provisions = provisions_by_doc[doc_id]
+        title_map = _build_title_map(doc_id, provisions)
+        if title_map:
+            print(f"[stage1] {doc_id} title_map: {title_map}", flush=True)
+        for rec in provisions:
+            structured_raws = {_norm_raw(c["raw"]) for c in rec["citations"]}
+            unit_id = _unit_id_of(rec["id"])
+            for m in parse_text_citations(
+                rec["text"],
+                doc_id=doc_id,
+                unit_id=unit_id,
+                title_map=title_map,
+            ):
+                if _norm_raw(m["raw"]) in structured_raws:
+                    continue
+                rec["citations"].append(
+                    {
+                        "kind": "TextMention",
+                        "pattern": m["pattern"],
+                        "provision_id": rec["id"],
+                        "document": doc_id,
+                        "raw": m["raw"],
+                        "external_mention": bool(m.get("external")),
+                        "doc_target": m.get("doc_target"),
+                        "target_uris": [
+                            "http://www.legislation.gov.uk/id/"
+                            + (
+                                id_map[d].get(t)
+                                or f"{d}/{_id_to_path(t)}"
+                            )
+                            for d, t in m["targets"]
+                        ],
+                    }
+                )
+        n_mentions = sum(
+            1 for rec in provisions for c in rec["citations"]
+            if c["kind"] == "TextMention"
+        )
+        print(
+            f"[stage1]   {doc_id}: {len(provisions)} provisions, "
+            f"{n_mentions} plain-text mentions",
+            flush=True,
+        )
 
     uri_map = build_uri_map(provisions_by_doc)
     rec_by_uri: dict[str, dict] = {}
@@ -184,6 +436,55 @@ def run() -> int:
     for doc_recs in provisions_by_doc.values():
         for rec in doc_recs:
             for cite in rec["citations"]:
+                if cite["kind"] == "TextMention":
+                    # plain-text mention: targets come from the parser;
+                    # classify each like structured citations
+                    cite["resolved"] = None
+                    for u in cite["target_uris"]:
+                        target = uri_map.get(u)
+                        if target is not None:
+                            if cite["resolved"] is None:
+                                cite["resolved"] = target
+                                cite["target_uri"] = u
+                            cite.setdefault("uri_resolution", {})[u] = {
+                                "uri": u,
+                                "document": target["document"],
+                                "id": target["id"],
+                            }
+                            stats["resolved_mention"] += 1
+                            continue
+                        if not u.startswith(DOC_ID_PREFIXES):
+                            cite["external_mention"] = True
+                            stats["mention_external"] += 1
+                            continue
+                        # in scope but absent from the revised text.
+                        # (a) some documents number Parts in roman numerals;
+                        # retry the roman spelling before giving up
+                        retry = _roman_part_uri(u)
+                        if retry is not None:
+                            target = uri_map.get(retry)
+                            if target is not None:
+                                if cite["resolved"] is None:
+                                    cite["resolved"] = target
+                                    cite["target_uri"] = retry
+                                cite.setdefault("uri_resolution", {})[u] = {
+                                    "uri": retry,
+                                    "document": target["document"],
+                                    "id": target["id"],
+                                    "roman_retry": True,
+                                }
+                                stats["resolved_mention"] += 1
+                                stats["mention_roman_retry"] += 1
+                                continue
+                        # (b) repealed dot-stub ancestor, nearest living
+                        # ancestor (fragment resolution), or missing
+                        _mark_missing_mention(cite, u, rec_by_uri, stats)
+                    if not cite["target_uris"]:
+                        if cite.get("external_mention"):
+                            stats["mention_external"] += 1
+                        else:
+                            stats["mention_unresolved"] += 1
+                    continue
                 if cite["kind"] == "Reference":
                     # plain-text same-document cross-reference, e.g.
                     # "Regulation 25(2)" -> resolved deterministically to
@@ -324,7 +625,7 @@ def run() -> int:
                 "internal_missing": bool(cite.get("internal_missing")),
                 "external": False,
             }
-            if cite["kind"] == "Reference":
+            if cite["kind"] in ("Reference", "TextMention"):
                 uris = cite.get("target_uris") or []
             else:
                 uris = [cite["target_uri"]] if cite.get("target_uri") else []
@@ -341,8 +642,28 @@ def run() -> int:
                             ]["status"],
                         }
                     )
+                    continue
+                # roman-retry or fragment-resolved mention: the row carries
+                # the ancestor provision as its target (stage 2 sees a normal
+                # resolved target; the fragment marker is extra metadata)
+                res = (cite.get("uri_resolution") or {}).get(u)
+                if res is not None:
+                    t: dict = {
+                        "uri": res["uri"],
+                        "document": res["document"],
+                        "id": res["id"],
+                        "status": status_by_key[
+                            (res["document"], res["id"])
+                        ]["status"],
+                    }
+                    if res.get("fragment"):
+                        t["fragment"] = res["fragment"]
+                    entry["targets"].append(t)
                 elif not u.startswith(DOC_ID_PREFIXES):
                     entry["external"] = True
+            if cite.get("external_mention") and not entry["targets"]:
+                # parser attributed the mention to an out-of-scope instrument
+                entry["external"] = True
             rt = cite.get("repealed_target")
             if rt:
                 entry["via_stub"] = {
@@ -397,6 +718,51 @@ def run() -> int:
     )
     lines.append(f"- plain-text References unparseable (logged with raw text): {stats['unresolved_reference']}")
     lines.append("")
+    lines.append("### Plain-text citation mentions (2026-12-08 parser)")
+    lines.append("")
+    lines.append(
+        "- mentions resolved to an in-scope provision (per target URI): "
+        f"{stats['resolved_mention']}"
+    )
+    lines.append(
+        f"- mentions to an in-scope provision that is absent from the "
+        f"revised text (broken references): {stats['mention_internal_missing']}"
+    )
+    lines.append(
+        f"- mentions to a provision repealed via a spent dot-stub: "
+        f"{stats['mention_repealed_target']}"
+    )
+    lines.append(
+        f"- mentions to targets outside scope (other instruments): "
+        f"{stats['mention_external']}"
+    )
+    lines.append(
+        f"- mentions resolved to the nearest existing ancestor provision "
+        f"(fragment: the named sub-element has no id of its own in the "
+        f"revised text): {stats['mention_fragment']}"
+    )
+    lines.append(
+        f"- mentions needing an arabic-to-roman Part-number retry: "
+        f"{stats['mention_roman_retry']}"
+    )
+    lines.append(
+        f"- mentions matched by the parser but with no resolvable target: "
+        f"{stats['mention_unresolved']}"
+    )
+    lines.append("")
+    lines.append("Mention counts by pattern:")
+    lines.append("")
+    lines.append("| pattern | count |")
+    lines.append("|---|---|")
+    pat_counts = Counter(
+        c.get("pattern")
+        for r in all_provisions
+        for c in r["citations"]
+        if c["kind"] == "TextMention"
+    )
+    for pat, n in pat_counts.most_common():
+        lines.append(f"| {pat} | {n} |")
+    lines.append("")
     lines.append(
         "Note: commentary notes (ukm notes in the CLML) carry thousands of "
         "Citation/CitationSubRef elements but are editorial, not operative "
@@ -426,6 +792,43 @@ def run() -> int:
                 f"| {m['citing']} | {m['raw']} | {m['target_uri']} "
                 f"| {_fmt_instruments(m['amending_instruments'])} |"
             )
+    lines.append("")
+
+    lines.append("## Mentions matched by the parser but not resolved in scope")
+    lines.append("")
+    unmatched_mentions = [
+        {
+            "citing": f"{rec['document']}#{rec['id']}",
+            "raw": c["raw"],
+            "pattern": c.get("pattern"),
+            "kind": (
+                "external"
+                if c.get("external_mention")
+                else "unparsed"
+            ),
+        }
+        for rec in all_provisions
+        for c in rec["citations"]
+        if c["kind"] == "TextMention"
+        and not (c.get("resolved") or c.get("internal_missing") or c.get("repealed_target"))
+    ]
+    lines.append(
+        f"{len(unmatched_mentions)} plain-text mentions matched a citation "
+        f"pattern but resolved to no in-scope provision (target outside the "
+        f"four documents, or target could not be located)."
+    )
+    lines.append("")
+    if not unmatched_mentions:
+        lines.append("None.")
+    else:
+        lines.append("| citing provision | raw text | pattern | reason |")
+        lines.append("|---|---|---|---|")
+        for m in unmatched_mentions[:500]:
+            lines.append(
+                f"| {m['citing']} | {m['raw']} | {m['pattern']} | {m['kind']} |"
+            )
+        if len(unmatched_mentions) > 500:
+            lines.append(f"| … | {len(unmatched_mentions) - 500} more | | |")
     lines.append("")
 
     lines.append("## Citations whose target is repealed")

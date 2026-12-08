@@ -16,7 +16,6 @@ from __future__ import annotations
 import bisect
 import json
 import re
-from datetime import date
 from pathlib import Path
 
 from lxml import etree
@@ -57,6 +56,7 @@ def _normalize(text: str) -> str:
 def _collect_text(el: etree._Element) -> str:
     """Operative text of el's subtree, excluding nested provisions and notes."""
     parts: list[str] = []
+    seen_tabular: set[str] = set()
 
     def walk(node: etree._Element) -> None:
         for child in node:
@@ -74,6 +74,17 @@ def _collect_text(el: etree._Element) -> str:
                 if child.tail:
                     parts.append(child.tail)
                 continue
+            if tag == "Tabular":
+                # A provision may carry several <Tabular> children; some XML
+                # repeats a byte-identical table more than once. Keep the
+                # first occurrence and any later, different one; skip exact
+                # duplicates (their tails still belong to the text).
+                ttext = _normalize("".join(child.itertext()))
+                if ttext in seen_tabular:
+                    if child.tail:
+                        parts.append(child.tail)
+                    continue
+                seen_tabular.add(ttext)
             if tag in PROVISION_TAGS and child.get("id"):
                 # nested provision: its text belongs to its own record
                 if child.tail:
@@ -213,10 +224,35 @@ def _heading(el: etree._Element, tag: str) -> str:
         if title is not None:
             return _normalize("".join(title.itertext()))
         return ""
+    if tag == "P1":
+        # Real section/regulation titles live in the Title of the enclosing
+        # P1group (the element that wraps the P1), e.g. "Outline of
+        # contributory system." Fall back to the number when untitled.
+        group = el.getparent()
+        if group is not None and isinstance(group.tag, str):
+            if etree.QName(group).localname == "P1group":
+                title = _find_child(group, "Title")
+                if title is not None:
+                    t = _normalize("".join(title.itertext()))
+                    if t:
+                        return t
     pnumber = _find_child(el, "Pnumber")
     if pnumber is not None:
         return _normalize("".join(pnumber.itertext()))
     return ""
+
+
+def _unit_title(el: etree._Element) -> str:
+    """Title of the P1group directly wrapping a P1 ("" if none)."""
+    group = el.getparent()
+    if group is None or not isinstance(group.tag, str):
+        return ""
+    if etree.QName(group).localname != "P1group":
+        return ""
+    title = _find_child(group, "Title")
+    if title is None:
+        return ""
+    return _normalize("".join(title.itertext()))
 
 
 def parse_document(
@@ -246,14 +282,21 @@ def parse_document(
     if body is None:
         raise ValueError(f"no Primary/Secondary element in {xml_path}")
 
-    today = date.today().isoformat()
-
     # commentary notes (ukm): keyed by id, used to attribute dot-stub repeal
     notes_by_ref: dict[str, str] = {}
     for c in root.iter(f"{{{NS}}}Commentary"):
         cid = c.get("id")
         if cid:
             notes_by_ref[cid] = _normalize("".join(c.itertext()))
+
+    # defined short titles (Term elements), e.g. "the Administration Act";
+    # used by the plain-text citation parser to map titles to documents.
+    defined_terms: dict[str, str] = {}
+    for t in root.iter(f"{{{NS}}}Term"):
+        tid = t.get("id")
+        if tid:
+            defined_terms[tid] = _normalize("".join(t.itertext()))
+    doc_info["defined_terms"] = defined_terms
 
     provisions: list[dict] = []
     citations: list[dict] = []
@@ -271,11 +314,17 @@ def parse_document(
             # transmits repeal to descendants unless they carry their own.
             status_basis = ""
             spent_note, spent_instrument = "", None
-            if _effective_attr(el, "Status") == "Repealed":
+            eff_status = _effective_attr(el, "Status")
+            if eff_status == "Repealed":
                 status = "repealed"
+            elif eff_status == "Prospective":
+                # CLML Status attribute, inherited from P1/P1group/Part/
+                # Schedule/Pblock ancestors (approved 2026-12-08: read the
+                # attribute, do not infer from RestrictStartDate dates).
+                status = "prospective"
+                status_basis = "clml_status"
             else:
-                rsd = _effective_attr(el, "RestrictStartDate")
-                status = "prospective" if (rsd and rsd > today) else "in_force"
+                status = "in_force"
                 if (
                     status == "in_force"
                     and not has_repeal
@@ -399,3 +448,144 @@ def write_jsonl(path: Path, records: list[dict]) -> None:
     with path.open("w") as fh:
         for rec in records:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# P1-level extraction units (approved 2026-12-08)
+#
+# Stage 3 extracts per section / regulation / schedule-paragraph, not per
+# fragment: one unit = one id-bearing P1 (Part/crossheading Pblocks, chapter
+# headings and title-only elements are not units). Each unit carries the real
+# section title (from the wrapping P1group's Title), the full operative text
+# including subsection numbering, and the list of id-bearing sub-provisions
+# (P2..P5) with human-readable labels derived from their ids.
+# ---------------------------------------------------------------------------
+
+_UNIT_ID_RE = re.compile(r"^(section|regulation|schedule)-")
+
+
+def _collect_text_full(
+    el: etree._Element, stop_at_ids: bool
+) -> str:
+    """Operative text of el including Pnumber numbering; Repeal subtrees and
+    Commentary are excluded. With stop_at_ids, id-bearing descendants are
+    excluded (their text belongs to their own sub-provision record)."""
+    parts: list[str] = []
+
+    def walk(node: etree._Element) -> None:
+        for child in node:
+            if not isinstance(child.tag, str):
+                if child.tail:
+                    parts.append(child.tail)
+                continue
+            tag = etree.QName(child).localname
+            if tag in SKIP_TAGS or child.tag.startswith(f"{{{METADATA_NS}}}"):
+                if child.tail:
+                    parts.append(child.tail)
+                continue
+            if tag == "Repeal":
+                continue
+            if stop_at_ids and tag in PROVISION_TAGS and child.get("id"):
+                if child.tail:
+                    parts.append(child.tail)
+                continue
+            if child.text:
+                parts.append(child.text)
+            walk(child)
+            if child.tail:
+                parts.append(child.tail)
+
+    if el.text:
+        parts.append(el.text)
+    walk(el)
+    return _normalize(" ".join(parts))
+
+
+def _sub_label(unit_id: str, sub_id: str) -> str:
+    """"(4)(a)(i)"-style label from a sub-provision id relative to its unit."""
+    suffix = sub_id[len(unit_id) :].lstrip("-")
+    return "".join(f"({tok})" for tok in suffix.split("-") if tok)
+
+
+def build_units(xml_path: Path, doc_id: str) -> list[dict]:
+    """P1-level extraction units for one document, in document order."""
+    tree = etree.parse(str(xml_path))
+    root = tree.getroot()
+    body = _find_child(root, "Primary")
+    if body is None:
+        body = _find_child(root, "Secondary")
+    if body is None:
+        raise ValueError(f"no Primary/Secondary element in {xml_path}")
+
+    units: list[dict] = []
+
+    def visit(el: etree._Element) -> None:
+        tag = etree.QName(el).localname if isinstance(el.tag, str) else ""
+        if tag == "P1" and el.get("id") and _UNIT_ID_RE.match(el.get("id")):
+            uid = el.get("id")
+            has_repeal = _has_repeal(el)
+            eff_status = _effective_attr(el, "Status")
+            if eff_status == "Repealed":
+                status, status_basis = "repealed", ""
+            elif eff_status == "Prospective":
+                status, status_basis = "prospective", "clml_status"
+            else:
+                status, status_basis = "in_force", ""
+            pnumber = _find_child(el, "Pnumber")
+            number = _normalize("".join(pnumber.itertext())) if pnumber is not None else ""
+            heading = _unit_title(el) or number
+            subs = []
+            for d in el.iter():
+                if d is el or not isinstance(d.tag, str):
+                    continue
+                did = d.get("id")
+                dtag = etree.QName(d).localname
+                if not did or dtag not in ("P2", "P3", "P4", "P5"):
+                    continue
+                if not did.startswith(uid + "-"):
+                    continue
+                subs.append(
+                    {
+                        "id": did,
+                        "label": _sub_label(uid, did),
+                        "depth": did.count("-") - uid.count("-"),
+                    }
+                )
+            units.append(
+                {
+                    "key": f"{doc_id}#{uid}",
+                    "document": doc_id,
+                    "id": uid,
+                    "kind": {
+                        "section": "section",
+                        "regulation": "regulation",
+                        "schedule": "schedule_para",
+                    }[_UNIT_ID_RE.match(uid).group(1)],
+                    "number": number,
+                    "heading": heading,
+                    "status": status,
+                    "status_basis": status_basis,
+                    "restrict_start_date": _effective_attr(el, "RestrictStartDate")
+                    or "",
+                    "text": _collect_text_full(el, stop_at_ids=False),
+                    "subs": subs,
+                    "has_repeal_content": has_repeal,
+                }
+            )
+        for child in el:
+            if isinstance(child.tag, str):
+                visit(child)
+
+    visit(body)
+
+    # deduplicate retained-repeal copies (same id twice): prefer the copy
+    # without Repeal content, exactly as for provision records
+    clean_ids = {u["id"] for u in units if not u["has_repeal_content"]}
+    kept: set[str] = set()
+    final: list[dict] = []
+    for u in units:
+        if u["id"] in kept or (u["has_repeal_content"] and u["id"] in clean_ids):
+            continue
+        kept.add(u["id"])
+        final.append(u)
+    return final
