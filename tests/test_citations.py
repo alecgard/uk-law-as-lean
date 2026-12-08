@@ -449,5 +449,28 @@ class TestTrailingInstrument(unittest.TestCase):
         self.assertFalse(ms[0]["external"])
 
 
+class TestYearFormAfterCitation(unittest.TestCase):
+    """Overseer item 3: 'the 1975 Act' (and 'the 2002 Regulations') trailing
+    a citation are out of scope — external with no targets."""
+
+    def test_of_the_1975_act_is_external(self):
+        text = "a contribution under section 11 of the 1975 Act shall be payable"
+        ms = parse_text_citations(
+            text, doc_id="ukpga/1992/4", unit_id="section-19"
+        )
+        self.assertEqual(len(ms), 1)
+        self.assertTrue(ms[0]["external"])
+        self.assertEqual(ms[0]["targets"], [])
+
+    def test_of_the_2002_regulations_is_external(self):
+        text = "the amount in section 12 of the 2002 Regulations applies"
+        ms = parse_text_citations(
+            text, doc_id="ukpga/2012/5", unit_id="section-76-1"
+        )
+        self.assertEqual(len(ms), 1)
+        self.assertTrue(ms[0]["external"])
+        self.assertEqual(ms[0]["targets"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

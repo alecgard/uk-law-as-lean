@@ -183,6 +183,11 @@ _OOS_WINDOW_RE = re.compile(
     r"(?:"
     r"(?P<abbrev>[A-Z]{3,10}\s+(?:19|20)\d{2})"  # "ITEPA 2003", "TMA 1970"
     r"|"
+    # Year-form title with the year first: "of the 1975 Act",
+    # "of the 2002 Regulations".
+    r"(?P<ytitle>(?:19|20)\d{2}\s+"
+    r"(?:Act|Regulations?|Order|Scheme|Rules|Code|Measure)\b)"
+    r"|"
     r"(?P<title>" + _OOS_WORD + r"(?:\s+" + _OOS_WORD + r"){0,7}"
     r"\s+(?:Act|Regulations?|Order|Scheme|Rules|Code|Measure)\b"
     + _OOS_YEAR + r")"
