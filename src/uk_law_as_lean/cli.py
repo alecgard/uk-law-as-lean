@@ -18,6 +18,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="process every in-force provision (default: 20-provision trial)")
     s3.add_argument("--limit", type=int, default=20)
     s3.add_argument("--workers", type=int, default=8)
+    jd = sub.add_parser("judge", help="Independent Claude Sonnet review judge")
+    jd.add_argument("mode", choices=["rules", "flags"])
+    jd.add_argument("--n", type=int, default=200)
+    jd.add_argument("--workers", type=int, default=2)
+    jd.add_argument("--write-csv", action="store_true",
+                    help="also write out/sample.csv from the same sample")
 
     args = parser.parse_args(argv)
     if args.command == "fetch-sample":
@@ -37,6 +43,12 @@ def main(argv: list[str] | None = None) -> int:
 
         rest = argv[argv.index("stage3") + 1:] if argv else sys.argv[2:]
         return run(rest)
+    if args.command == "judge":
+        from .judge import run_flags, run_rules
+
+        if args.mode == "rules":
+            return run_rules(args.n, args.workers, args.write_csv)
+        return run_flags()
     return 0
 
 
