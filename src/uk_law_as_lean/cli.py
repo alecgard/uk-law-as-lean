@@ -13,6 +13,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("fetch-sample", help="Download one doc XML and one effects feed, report sizes")
     sub.add_parser("stage1", help="Stage 1: structure extraction (no LLM)")
     sub.add_parser("stage2", help="Stage 2: Lean 4 formalisation (no LLM)")
+    s3 = sub.add_parser("stage3", help="Stage 3: DeepSeek rule extraction")
+    s3.add_argument("--full", action="store_true",
+                    help="process every in-force provision (default: 20-provision trial)")
+    s3.add_argument("--limit", type=int, default=20)
+    s3.add_argument("--workers", type=int, default=8)
 
     args = parser.parse_args(argv)
     if args.command == "fetch-sample":
@@ -27,6 +32,11 @@ def main(argv: list[str] | None = None) -> int:
         from .stage2 import run
 
         return run()
+    if args.command == "stage3":
+        from .stage3 import run
+
+        rest = argv[argv.index("stage3") + 1:] if argv else sys.argv[2:]
+        return run(rest)
     return 0
 
 

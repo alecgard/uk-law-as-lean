@@ -1,0 +1,39 @@
+{
+  "total": 0.003148,
+  "by_stage": {
+    "smoke": {
+      "cost": 4.3e-05,
+      "requests": 4,
+      "in_tokens": 130,
+      "out_tokens": 59,
+      "cached_tokens": 0,
+      "models": {
+        "deepseek-v4.1-flash": {
+          "requests": 4,
+          "in_tokens": 130,
+          "out_tokens": 59,
+          "cached_tokens": 0,
+          "cost": 4.3e-05
+        }
+      },
+      "reasoning_tokens": 12
+    },
+    "stage3": {
+      "cost": 0.003105,
+      "requests": 20,
+      "in_tokens": 10274,
+      "out_tokens": 5032,
+      "cached_tokens": 4608,
+      "models": {
+        "deepseek-v4.1-flash": {
+          "requests": 20,
+          "in_tokens": 10274,
+          "out_tokens": 5032,
+          "cached_tokens": 4608,
+          "cost": 0.003105
+        }
+      },
+      "reasoning_tokens": 0
+    }
+  }
+}
