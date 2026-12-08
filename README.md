@@ -102,3 +102,5 @@ page with embedded JSON — no build step, no external requests.
 
 Work in progress. Stages 1–3 are implemented; stages 4–5 are planned.
 The deployed viewer reflects the last regeneration of `out/index.html`.
+The deployed viewer is a pre-review snapshot (15:33, 8 Dec); its citation
+counts and rules are superseded.
