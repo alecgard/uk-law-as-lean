@@ -4,10 +4,56 @@ from lxml import etree
 
 from uk_law_as_lean.parse import _collect_text
 from uk_law_as_lean.stage1 import (
+    _analysis_row_counts,
     _build_title_map,
     _inside_amendment_text,
     _is_derivations_table,
 )
+
+
+class TestAnalysisRowCounts(unittest.TestCase):
+    """Overseer item 7: report broken counts computed from the rows of
+    data/citation_analysis.jsonl, with the counting unit (one row per
+    citation string, not per target URI) stated."""
+
+    @staticmethod
+    def _row(**kw):
+        base = {
+            "citing": "d#p",
+            "document": "d",
+            "id": "p",
+            "kind": "TextMention",
+            "raw": "section 1",
+            "targets": [],
+            "via_stub": None,
+            "internal_missing": False,
+            "external": False,
+            "inside_amendment_text": False,
+        }
+        base.update(kw)
+        return base
+
+    def test_counts_and_unit(self):
+        rows = [
+            self._row(targets=[{"uri": "u1", "status": "in_force"}]),
+            self._row(internal_missing=True),
+            self._row(external=True),
+            self._row(
+                via_stub={"document": "d", "id": "p2", "status": "repealed"}
+            ),
+            self._row(internal_missing=True, inside_amendment_text=True),
+            # overlap: external row that also carries a resolved target
+            self._row(external=True, targets=[{"uri": "u2"}]),
+        ]
+        counts = _analysis_row_counts(rows)
+        self.assertEqual(counts["resolved_rows"], 2)
+        self.assertEqual(counts["broken_rows"], 2)
+        self.assertEqual(counts["external_rows"], 2)
+        self.assertEqual(counts["via_stub_rows"], 1)
+        self.assertEqual(counts["in_amendment_rows"], 1)
+
+    def test_empty(self):
+        self.assertEqual(dict(_analysis_row_counts([])), {})
 
 
 class TestBuildTitleMap(unittest.TestCase):

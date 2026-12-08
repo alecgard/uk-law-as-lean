@@ -148,6 +148,28 @@ def _inside_amendment_text(spans: list, start: int, end: int) -> bool:
     return any(start >= s and end <= e for s, e in spans)
 
 
+def _analysis_row_counts(rows: list[dict]) -> Counter:
+    """Row-level counts over data/citation_analysis.jsonl entries.
+
+    Counting unit: one row per cross-reference string in one provision
+    (a row may carry several target URIs, so row counts differ from the
+    per-target-URI mention counts in the stats). Categories overlap by
+    design: a row can be external AND carry a resolved target, etc."""
+    counts: Counter = Counter()
+    for e in rows:
+        if e["internal_missing"]:
+            counts["broken_rows"] += 1
+        if e["external"]:
+            counts["external_rows"] += 1
+        if e["via_stub"]:
+            counts["via_stub_rows"] += 1
+        if e.get("inside_amendment_text"):
+            counts["in_amendment_rows"] += 1
+        if e["targets"]:
+            counts["resolved_rows"] += 1
+    return counts
+
+
 def _is_derivations_table(rec: dict) -> bool:
     """Editorial tables of derivations, not operative text (Overseer item 6).
 
@@ -700,6 +722,7 @@ def run() -> int:
                 }
             citation_analysis.append(entry)
     write_jsonl(DATA_DIR / "citation_analysis.jsonl", citation_analysis)
+    row_counts = _analysis_row_counts(citation_analysis)
 
     # ---- report -------------------------------------------------------------
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -734,6 +757,12 @@ def run() -> int:
     lines.append(
         f"- citations unresolved, target inside an in-scope document but "
         f"absent (broken references): {stats['internal_missing']}"
+    )
+    lines.append(
+        f"  - of which plain-text mentions: "
+        f"{stats['mention_internal_missing']} (per-target-URI unit; the "
+        f"remaining {stats['internal_missing'] - stats['mention_internal_missing']} "
+        f"are structured Citation elements)"
     )
     lines.append(
         f"- citations to a provision repealed via a spent dot-stub (target's "
@@ -804,6 +833,38 @@ def run() -> int:
         "these are classified repealed with `status_basis: dot_stub` and "
         "attributed to the amending instrument named in their commentary note "
         "where one exists."
+    )
+    lines.append("")
+
+    lines.append("## Citation analysis artifact (data/citation_analysis.jsonl)")
+    lines.append("")
+    lines.append(
+        "Counting unit: one row per cross-reference string in one provision "
+        "(a row may carry several target URIs, so row counts are lower than "
+        "the per-target-URI mention counts above). Doc-level statute-title "
+        "mentions (`doc_target`) are excluded from this artifact."
+    )
+    lines.append("")
+    lines.append(f"- total rows: {len(citation_analysis)}")
+    lines.append(
+        f"- rows with at least one resolved in-scope target: "
+        f"{row_counts['resolved_rows']}"
+    )
+    lines.append(
+        f"- broken rows (target inside an in-scope document but absent from "
+        f"the revised text): {row_counts['broken_rows']}"
+    )
+    lines.append(
+        f"- external rows (target is another instrument, e.g. EU legislation): "
+        f"{row_counts['external_rows']}"
+    )
+    lines.append(
+        f"- rows routed via a spent dot-stub ancestor: "
+        f"{row_counts['via_stub_rows']}"
+    )
+    lines.append(
+        f"- mentions inside inserted/amendment text (not counted broken): "
+        f"{row_counts['in_amendment_rows']}"
     )
     lines.append("")
 
