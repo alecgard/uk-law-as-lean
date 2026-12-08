@@ -1,0 +1,22 @@
+[project]
+name = "uk-law-as-lean"
+version = "0.1.0"
+description = "Proof of concept: find logical errors in UK social security legislation"
+authors = [
+    { name = "Alec's agents (Mac Studio)", email = "8722299+alecgard@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28",
+    "lxml>=6.0",
+]
+
+[project.scripts]
+uk-law-as-lean = "uk_law_as_lean.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "uk_law_as_lean"

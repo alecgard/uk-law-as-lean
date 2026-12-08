@@ -1,0 +1,401 @@
+"""Parse legislation.gov.uk CLML (revised/current versions) into provisions.
+
+Every provision-like element (Part, Pblock, groups, P1..P5, Schedule, Para,
+ListItem, Where) carrying an id becomes one record. Text is the provision's
+own operative text: nested provisions belong to their own records and
+Commentary elements are notes. Repeal content is never current text: the
+revised CLML retains repealed wording (RetainText="true") alongside its
+substitution, so Repeal subtrees are excluded everywhere and a provision
+whose entire operative text is repealed is marked status="repealed". When a
+retained repeal leaves two elements with the same id (old text + substitution),
+the non-repealed copy wins.
+"""
+
+from __future__ import annotations
+
+import bisect
+import json
+import re
+from datetime import date
+from pathlib import Path
+
+from lxml import etree
+
+NS = "http://www.legislation.gov.uk/namespaces/legislation"
+METADATA_NS = "http://www.legislation.gov.uk/namespaces/metadata"
+DC_NS = "http://purl.org/dc/elements/1.1/"
+
+PROVISION_TAGS = {
+    "Part",
+    "Pblock",
+    "P1group",
+    "P2group",
+    "P3group",
+    "P1",
+    "P2",
+    "P3",
+    "P4",
+    "P5",
+    "Schedule",
+    "Para",
+    "ListItem",
+    "Where",
+}
+
+# Elements whose content is commentary/notes, never operative text.
+SKIP_TAGS = {"Commentary"}
+# Numbering is carried in the `number` field, not the text.
+SKIP_TEXT_TAGS = {"Pnumber"}
+
+_WS_RE = re.compile(r"\s+")
+
+
+def _normalize(text: str) -> str:
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _collect_text(el: etree._Element) -> str:
+    """Operative text of el's subtree, excluding nested provisions and notes."""
+    parts: list[str] = []
+
+    def walk(node: etree._Element) -> None:
+        for child in node:
+            if not isinstance(child.tag, str):
+                # comment / processing instruction: keep its tail only
+                if child.tail:
+                    parts.append(child.tail)
+                continue
+            tag = etree.QName(child).localname
+            if tag in SKIP_TAGS or child.tag.startswith(f"{{{METADATA_NS}}}"):
+                if child.tail:
+                    parts.append(child.tail)
+                continue
+            if tag in SKIP_TEXT_TAGS:
+                if child.tail:
+                    parts.append(child.tail)
+                continue
+            if tag in PROVISION_TAGS and child.get("id"):
+                # nested provision: its text belongs to its own record
+                if child.tail:
+                    parts.append(child.tail)
+                continue
+            if tag == "Repeal":
+                # repealed text (retained or not) is not current text
+                continue
+            if child.text:
+                parts.append(child.text)
+            walk(child)
+            if child.tail:
+                parts.append(child.tail)
+
+    if el.text:
+        parts.append(el.text)
+    walk(el)
+    return _normalize(" ".join(parts))
+
+
+def _collect_citations(el: etree._Element) -> list[etree._Element]:
+    """Citation/CitationSubRef elements in el's operative text only."""
+    out: list[etree._Element] = []
+
+    def walk(node: etree._Element) -> None:
+        for child in node:
+            if not isinstance(child.tag, str):
+                continue
+            tag = etree.QName(child).localname
+            if tag in SKIP_TAGS or child.tag.startswith(f"{{{METADATA_NS}}}"):
+                continue
+            if tag == "Repeal":
+                continue  # repealed text is not current text
+            if tag in PROVISION_TAGS and child.get("id"):
+                continue  # nested provision handles its own citations
+            if tag in ("Citation", "CitationSubRef"):
+                out.append(child)
+            walk(child)
+
+    walk(el)
+    return out
+
+
+def _collect_references(el: etree._Element) -> list[etree._Element]:
+    """Reference elements (plain-text same-document cross-references like
+    'Regulation 25(2)') in el's operative text only."""
+    out: list[etree._Element] = []
+
+    def walk(node: etree._Element) -> None:
+        for child in node:
+            if not isinstance(child.tag, str):
+                continue
+            tag = etree.QName(child).localname
+            if tag in SKIP_TAGS or child.tag.startswith(f"{{{METADATA_NS}}}"):
+                continue
+            if tag == "Repeal":
+                continue  # repealed text is not current text
+            if tag in PROVISION_TAGS and child.get("id"):
+                continue
+            if tag == "Reference":
+                out.append(child)
+            walk(child)
+
+    walk(el)
+    return out
+
+
+def _has_repeal(el: etree._Element) -> bool:
+    """True if el's subtree contains any Repeal element."""
+    return any(
+        isinstance(d.tag, str) and etree.QName(d).localname == "Repeal"
+        for d in el.iter()
+    )
+
+
+def _effective_attr(el: etree._Element, name: str) -> str | None:
+    """Value of attr on el or, failing that, the nearest ancestor / document."""
+    node: etree._Element | None = el
+    while node is not None:
+        if node.get(name):
+            return node.get(name)
+        node = node.getparent()
+    return None
+
+
+def _find_child(el: etree._Element, localname: str) -> etree._Element | None:
+    for child in el:
+        if isinstance(child.tag, str) and etree.QName(child).localname == localname:
+            return child
+    return None
+
+
+# A spent provision is left in the revised CLML as a structural leaf (no
+# descendant carries an id) whose text is dots ("...") or empty. There is no
+# Status or Repeal metadata for these; the dots/empty placeholder is the only
+# signal. Containers whose children carry ids are live wrappers, not stubs.
+_SPENT_TEXT = re.compile(r"[\s.]*\Z")
+
+
+def _is_structural_leaf(el: etree._Element) -> bool:
+    """True when no descendant of el carries an id attribute."""
+    for d in el.iter():
+        if d is not el and isinstance(d.tag, str) and d.get("id"):
+            return False
+    return True
+
+
+def _spent_attribution(
+    el: etree._Element, notes_by_ref: dict[str, str]
+) -> tuple[str, str | None]:
+    """For a dot-stub provision, return (commentary note, amending instrument)
+    if a CommentaryRef in the subtree resolves to a note naming the repealer.
+    Refs nested inside Addition/Omission count; a ref on the provision's own
+    Pnumber is preferred."""
+    refs = [
+        d
+        for d in el.iter()
+        if isinstance(d.tag, str) and etree.QName(d).localname == "CommentaryRef"
+    ]
+    refs.sort(
+        key=lambda d: 0
+        if d.getparent() is not None
+        and etree.QName(d.getparent()).localname == "Pnumber"
+        else 1
+    )
+    for ref in refs:
+        note = notes_by_ref.get(ref.get("Ref") or "")
+        if note:
+            m = re.search(r"\bby\s+(.+?)\s+\((?:c\.|S\.I\.)", note)
+            return note, (m.group(1).strip() if m else None)
+    return "", None
+
+
+def _heading(el: etree._Element, tag: str) -> str:
+    if tag in ("Part", "Pblock", "P1group", "P2group", "P3group", "Schedule"):
+        title = _find_child(el, "Title")
+        if title is not None:
+            return _normalize("".join(title.itertext()))
+        return ""
+    pnumber = _find_child(el, "Pnumber")
+    if pnumber is not None:
+        return _normalize("".join(pnumber.itertext()))
+    return ""
+
+
+def parse_document(
+    xml_path: Path, doc_id: str
+) -> tuple[list[dict], list[dict], dict]:
+    """Return (provision records, citation records, doc info) for one document."""
+    tree = etree.parse(str(xml_path))
+    root = tree.getroot()
+
+    doc_info = {
+        "document": doc_id,
+        "title": "",
+        "restrict_extent": root.get("RestrictExtent") or "",
+        "restrict_start_date": root.get("RestrictStartDate") or "",
+    }
+    metadata = _find_child(root, "Metadata")
+    if metadata is not None:
+        title = metadata.find(f"{{{DC_NS}}}title")
+        if title is not None and title.text:
+            doc_info["title"] = title.text.strip()
+
+    # Primary legislation nests under <Primary>, statutory instruments under
+    # <Secondary>; both contain <Body> (and possibly <Schedules>).
+    body = _find_child(root, "Primary")
+    if body is None:
+        body = _find_child(root, "Secondary")
+    if body is None:
+        raise ValueError(f"no Primary/Secondary element in {xml_path}")
+
+    today = date.today().isoformat()
+
+    # commentary notes (ukm): keyed by id, used to attribute dot-stub repeal
+    notes_by_ref: dict[str, str] = {}
+    for c in root.iter(f"{{{NS}}}Commentary"):
+        cid = c.get("id")
+        if cid:
+            notes_by_ref[cid] = _normalize("".join(c.itertext()))
+
+    provisions: list[dict] = []
+    citations: list[dict] = []
+
+    def visit(el: etree._Element) -> None:
+        tag = etree.QName(el).localname if isinstance(el.tag, str) else ""
+        if tag in PROVISION_TAGS and el.get("id"):
+            doc_uri = el.get("DocumentURI") or ""
+            prefix = "http://www.legislation.gov.uk/"
+            path = doc_uri[len(prefix):] if doc_uri.startswith(prefix) else ""
+            text = _collect_text(el)
+            has_repeal = _has_repeal(el)
+            # Status is an effective attribute in CLML: a container marked
+            # Repealed (e.g. a wholly repealed Part left as dot-stubs)
+            # transmits repeal to descendants unless they carry their own.
+            status_basis = ""
+            spent_note, spent_instrument = "", None
+            if _effective_attr(el, "Status") == "Repealed":
+                status = "repealed"
+            else:
+                rsd = _effective_attr(el, "RestrictStartDate")
+                status = "prospective" if (rsd and rsd > today) else "in_force"
+                if (
+                    status == "in_force"
+                    and not has_repeal
+                    and _SPENT_TEXT.fullmatch(text)
+                    and _is_structural_leaf(el)
+                ):
+                    # spent placeholder: dots/empty text, no id-bearing
+                    # descendants, no Status/Repeal metadata. (Provisions
+                    # whose text is entirely inside Repeal elements carry
+                    # explicit repeal metadata and are handled by inference.)
+                    status = "repealed"
+                    status_basis = "dot_stub"
+                    spent_note, spent_instrument = _spent_attribution(el, notes_by_ref)
+            provisions.append(
+                {
+                    "id": el.get("id"),
+                    "document": doc_id,
+                    "path": path,
+                    "kind": tag,
+                    "number": _heading(el, tag),
+                    "heading": _heading(el, tag),
+                    "text": text,
+                    "extent": _effective_attr(el, "RestrictExtent")
+                    or doc_info["restrict_extent"],
+                    "status": status,
+                    "status_basis": status_basis,
+                    "spent_note": spent_note,
+                    "spent_instrument": spent_instrument,
+                    "restrict_start_date": _effective_attr(el, "RestrictStartDate")
+                    or "",
+                    # a retained-repeal copy whose current text lives in
+                    # another element with the same id (or nowhere)
+                    "superseded": has_repeal and not text,
+                    "has_repeal_content": has_repeal,
+                }
+            )
+            for cite in _collect_citations(el):
+                citations.append(
+                    {
+                        "provision_id": el.get("id"),
+                        "document": doc_id,
+                        "kind": etree.QName(cite).localname,
+                        "raw": _normalize("".join(cite.itertext())),
+                        "target_uri": cite.get("URI") or "",
+                        "citation_ref": cite.get("CitationRef") or "",
+                        "section_ref": cite.get("SectionRef") or "",
+                    }
+                )
+            for ref in _collect_references(el):
+                citations.append(
+                    {
+                        "provision_id": el.get("id"),
+                        "document": doc_id,
+                        "kind": "Reference",
+                        "raw": _normalize("".join(ref.itertext())),
+                        "target_uri": "",
+                        "citation_ref": "",
+                        "section_ref": "",
+                    }
+                )
+        for child in el:
+            if isinstance(child.tag, str):
+                visit(child)
+
+    visit(body)
+
+    # Infer repeal where every scrap of operative text is repealed (the
+    # retained wording only). A provision's text excludes nested provisions,
+    # so a parent's own text can be empty while its children are in force:
+    # process deepest-first (child ids are always longer), mark leaf
+    # provisions with no surviving text as repealed, and containers only
+    # when every descendant is repealed too.
+    ids_sorted = sorted(r["id"] for r in provisions)
+    id_to_rec: dict[str, dict] = {}
+    for r in provisions:
+        id_to_rec.setdefault(r["id"], r)
+    for rec in sorted(provisions, key=lambda r: len(r["id"]), reverse=True):
+        if rec["status"] == "repealed" or not rec["superseded"]:
+            continue
+        prefix = rec["id"] + "-"
+        lo = bisect.bisect_left(ids_sorted, prefix)
+        hi = bisect.bisect_left(ids_sorted, rec["id"] + "\uffff")
+        descendants = [d for d in ids_sorted[lo:hi] if d.startswith(prefix)]
+        if any(id_to_rec[d]["status"] != "repealed" for d in descendants):
+            continue  # partially repealed container stays in force
+        rec["status"] = "repealed"
+        rec["status_basis"] = "inferred_repeal"
+
+    # Deduplicate: a retained repeal can leave two elements sharing one id
+    # (the repealed wording and its substitution). Prefer the copy with no
+    # Repeal content; if every copy is repealed, keep the first.
+    clean_ids = {r["id"] for r in provisions if not r["has_repeal_content"]}
+    kept: set[str] = set()
+    final: list[dict] = []
+    dropped: list[str] = []
+    for rec in provisions:
+        rid = rec["id"]
+        if rid in kept or (rec["has_repeal_content"] and rid in clean_ids):
+            dropped.append(rid)
+            continue
+        kept.add(rid)
+        final.append(rec)
+    if dropped:
+        doc_info["dropped_duplicate_ids"] = sorted(set(dropped))
+
+    return final, citations, doc_info
+
+
+def build_uri_map(provisions_by_doc: dict[str, list[dict]]) -> dict[str, dict]:
+    """Map legislation.gov.uk id-URIs -> {document, id} for every provision."""
+    uri_map: dict[str, dict] = {}
+    for doc_id, provisions in provisions_by_doc.items():
+        for rec in provisions:
+            uri = f"http://www.legislation.gov.uk/id/{rec['path']}"
+            uri_map[uri] = {"document": doc_id, "id": rec["id"]}
+    return uri_map
+
+
+def write_jsonl(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
