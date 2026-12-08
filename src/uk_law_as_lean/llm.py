@@ -202,9 +202,12 @@ def chat(
         key = _cache_key(model, messages, temperature, extra)
         cpath = _cache_path(key)
         if cpath.exists():
-            hit = json.loads(cpath.read_text())
-            return {"content": hit["content"], "usage": hit["usage"],
-                    "model": model, "cached": True}
+            try:
+                hit = json.loads(cpath.read_text())
+                return {"content": hit["content"], "usage": hit["usage"],
+                        "model": model, "cached": True}
+            except (json.JSONDecodeError, KeyError, OSError):
+                cpath.unlink(missing_ok=True)  # corrupt entry: refetch
 
         delay = 2.0
         for attempt in range(1, max_attempts + 1):
@@ -247,9 +250,12 @@ def chat(
                 else:
                     cost = computed
                 CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                cpath.write_text(json.dumps(
+                tmp = cpath.with_name(
+                    f"{key}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(
                     {"content": content, "usage": usage, "model": model}
                 ))
+                tmp.replace(cpath)
                 _charge(stage, model, usage, cost)
                 return {"content": content, "usage": usage,
                         "model": model, "cached": False}

@@ -1,14 +1,15 @@
 # Stage 3 report — DeepSeek rule extraction
 
-Generated 2026-12-08T14:46:00+00:00 — mode: **trial(20)**.
+Generated 2026-12-08T15:02:14+00:00 — mode: **trial(20)**.
 
 ## Run
 
 - provisions processed: 20
 - models used: deepseek-v4.1-flash ×20
-- rules accepted: **50** (avg 2.50/provision)
-- rules dropped by verification: **22** ({'offsets': 22})
-- rule types: {'condition': 20, 'definition': 13, 'procedure': 9, 'other': 4, 'eligibility': 3, 'amount': 1}
+- rules accepted: **72** (avg 3.60/provision)
+- rules snapped to evidence: **22** (model offsets drifted; evidence was a unique verbatim substring)
+- rules dropped by verification: **0** 
+- rule types: {'definition': 29, 'condition': 25, 'procedure': 9, 'other': 4, 'eligibility': 3, 'amount': 2}
 - reasoning_effort: none; temperature 0; ≤8 workers
 
 ## Spend
@@ -67,23 +68,23 @@ Generated 2026-12-08T14:46:00+00:00 — mode: **trial(20)**.
 
     …statutory adoption pay for a period shall be deducted from a[ny such benefit in respect of the same period and a person sh]all be entitled to such benefit only if there is a balance a…
 
-### 8. `ukpga/1992/4#section-176-2-c` — condition — Powers under paragraph (a) provisions
+### 8. `ukpga/1992/4#section-171ZP-3` — amount — Weekly rate equal to balance
+
+- offsets: [264, 320) of 321 chars; value: None unit: None
+- defined terms: []
+
+    …benefit only if there is a balance after the deduction and, [if there is such a balance, at a weekly rate equal to it].…
+
+### 9. `ukpga/1992/4#section-176-2-c` — condition — Regulations replacing previous provisions
+
+- offsets: [0, 249) of 249 chars; value: None unit: None
+- defined terms: []
+
+    …[regulations which, in so far as they are made under powers conferred by any provision mentioned in paragraph (a) of that subsection (other than section 145 ...), only replace provisions of previous regulations with new provisions to the same effect.]…
+
+### 10. `ukpga/1992/4#section-176-2-c` — condition — Powers under paragraph (a) provisions
 
 - offsets: [44, 152) of 249 chars; value: None unit: None
 - defined terms: []
 
     …regulations which, in so far as they are mad[e under powers conferred by any provision mentioned in paragraph (a) of that subsection (other than section ]145 ...), only replace provisions of previous regulations wi…
-
-### 9. `ukpga/1992/4#section-176-2-c` — other — Exclusion of section 145
-
-- offsets: [130, 152) of 249 chars; value: None unit: None
-- defined terms: []
-
-    …y any provision mentioned in paragraph (a) of that subsectio[n (other than section ]145 ...), only replace provisions of previous regulations wi…
-
-### 10. `ukpga/1992/4#section-176-2-c` — condition — New provisions same effect
-
-- offsets: [159, 249) of 249 chars; value: None unit: None
-- defined terms: []
-
-    …paragraph (a) of that subsection (other than section 145 ...[), only replace provisions of previous regulations with new provisions to the same effect.]…

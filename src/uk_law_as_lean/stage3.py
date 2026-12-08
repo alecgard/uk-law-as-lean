@@ -3,7 +3,9 @@
 For each in-force provision, ask DeepSeek for structured rules as JSON:
 type, subject, character offsets into the provision text, value/unit,
 defined terms, and a verbatim evidence substring. Offsets and evidence are
-verified in code; rules that fail verification are dropped and logged.
+verified in code: rules whose offsets drifted are snapped onto their unique
+verbatim evidence span (approved at the 2026-12-08 trial review); rules
+failing all verification are dropped and logged.
 Surviving rules go to data/rules.jsonl.
 
 Trial mode (default) processes 20 deterministically spread provisions,
@@ -109,17 +111,26 @@ def _validate_rule(rule, text: str) -> tuple[dict | None, str | None]:
         return None, "non-integer offsets"
     if not isinstance(start, int) or not isinstance(end, int):
         return None, "non-integer offsets"
-    if not (0 <= start < end <= len(text)):
-        return None, f"offsets [{start},{end}) out of range 0..{len(text)}"
     evidence = rule.get("evidence")
     if not isinstance(evidence, str) or not evidence.strip():
         return None, "missing evidence"
     idx = text.find(evidence)
     if idx == -1:
         return None, "evidence not a verbatim substring"
-    if not (idx < end and start < idx + len(evidence)):
-        return None, (f"offsets [{start},{end}) do not overlap evidence "
-                      f"at [{idx},{idx + len(evidence)})")
+    n_occ = text.count(evidence)
+    snapped = False
+    if 0 <= start < end <= len(text) and idx < end and start < idx + len(evidence):
+        pass  # model offsets valid and overlapping the evidence: keep as given
+    elif n_occ == 1:
+        # offsets out of range or drifted off the evidence, but the evidence
+        # is a unique verbatim substring: snap the span onto it (approved at
+        # the 2026-12-08 trial review)
+        start, end = idx, idx + len(evidence)
+        snapped = True
+    else:
+        return None, (f"offsets [{start},{end}) do not overlap evidence at "
+                      f"[{idx},{idx + len(evidence)}) and evidence occurs "
+                      f"{n_occ}x (ambiguous)")
     value = rule.get("value")
     if value is not None and not isinstance(value, (str, int, float)):
         return None, "bad value"
@@ -139,6 +150,7 @@ def _validate_rule(rule, text: str) -> tuple[dict | None, str | None]:
         "defined_terms": terms,
         "evidence": evidence,
         "span": text[start:end],
+        "snapped": snapped,
     }, None
 
 
@@ -243,7 +255,7 @@ def run(argv: list[str] | None = None) -> int:
             rec = fut.result()
             results[rec["key"]] = rec
             done += 1
-            if done % 10 == 0 or done == len(selected):
+            if done % max(10, len(selected) // 100) == 0 or done == len(selected):
                 print(f"[stage3] {done}/{len(selected)} done, "
                       f"spend ${llm.spend_total():.4f}", flush=True)
             if rec["error"] and rec["error"].startswith("BUDGET"):
@@ -263,6 +275,8 @@ def run(argv: list[str] | None = None) -> int:
     # ---- stats -------------------------------------------------------------
     n_rules = sum(len(r["rules"]) for r in ordered)
     n_dropped = sum(len(r["dropped"]) for r in ordered)
+    n_snapped = sum(1 for r in ordered for rule in r["rules"]
+                    if rule.get("snapped"))
     drop_reasons = Counter(
         d["reason"].split(" ")[0] for r in ordered for d in r["dropped"])
     type_counts = Counter(
@@ -313,6 +327,8 @@ def run(argv: list[str] | None = None) -> int:
         f"- models used: "
         + ", ".join(f"{m} ×{c}" for m, c in models_used.items()),
         f"- rules accepted: **{n_rules}** (avg {avg_rules:.2f}/provision)",
+        f"- rules snapped to evidence: **{n_snapped}** (model offsets "
+        "drifted; evidence was a unique verbatim substring)",
         f"- rules dropped by verification: **{n_dropped}** "
         + (f"({dict(drop_reasons)})" if drop_reasons else ""),
         f"- rule types: {dict(type_counts.most_common())}",
@@ -334,8 +350,8 @@ def run(argv: list[str] | None = None) -> int:
     (OUT_DIR / ("stage3_report.md" if args.full else "stage3_trial.md")).write_text(
         "\n".join(rep))
 
-    print(f"[stage3] rules accepted {n_rules}, dropped {n_dropped}, "
-          f"errors {len(errors)}")
+    print(f"[stage3] rules accepted {n_rules} ({n_snapped} snapped to "
+          f"evidence), dropped {n_dropped}, errors {len(errors)}")
     for k, e in errors[:10]:
         print(f"[stage3] ERROR {k}: {e}")
     print(f"[stage3] spend ${spend['total']:.4f} / ${llm.BUDGET_CAP:.2f}")
