@@ -383,12 +383,11 @@ def run() -> int:
             owner["citations"].append(cite)
 
         # Overseer item 6: tables of derivations are editorial aids, not
-        # operative text; drop their citations and log the exclusion.
+        # operative text; drop their citations (structured and plain-text
+        # mentions, the latter skipped in the mention pass below) and log.
         for rec in provisions:
             if _is_derivations_table(rec):
-                derivations_excluded.append(
-                    (doc_id, rec["id"], len(rec["citations"]))
-                )
+                derivations_excluded.append((doc_id, rec["id"]))
                 rec["citations"] = []
 
         print(f"[stage1] fetching effects feed for {doc_id} ...", flush=True)
@@ -396,10 +395,9 @@ def run() -> int:
         effects.extend(doc_effects)
         print(f"[stage1]   {len(doc_effects)} effects", flush=True)
 
-    for doc, pid, n in derivations_excluded:
+    for doc, pid in derivations_excluded:
         print(
-            f"[stage1] derivations table excluded: {doc}#{pid} "
-            f"({n} citations dropped)",
+            f"[stage1] derivations table excluded: {doc}#{pid}",
             flush=True,
         )
 
@@ -413,6 +411,9 @@ def run() -> int:
         if title_map:
             print(f"[stage1] {doc_id} title_map: {title_map}", flush=True)
         for rec in provisions:
+            if _is_derivations_table(rec):
+                # Overseer item 6: no plain-text mentions either
+                continue
             structured_raws = {_norm_raw(c["raw"]) for c in rec["citations"]}
             unit_id = _unit_id_of(rec["id"])
             for m in parse_text_citations(
