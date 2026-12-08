@@ -113,16 +113,35 @@ _REL_PATTERNS = [
 
 # Main token scan. Titles first, then citation keywords, then the tokens that
 # extend a citation (parenthesised sub-token, number, connector, separator).
-_MASTER_RE = re.compile(
-    r"(?P<title>\b(?:the\s+)?(?:" + "|".join(_TITLE_ALTS) + r")\b)"
-    r"|\b(?P<kw>sections?|regulations?|schedules?|parts?)\b"
-    r"|(?P<paren>\(\w+\))"
-    r"|\b(?P<num>\d+(?:[A-Z])?)\b"
-    r"|\b(?P<roman>[IVXLC]+)\b"
-    r"|\b(?P<conj>to|and|or)\b"
-    r"|[,;]",
-    re.IGNORECASE,
-)
+# ``title_surfaces`` are the per-document short-title surfaces defined by the
+# citing document's own definitions (e.g. "the act" in uksi/2013/376), given
+# longest-first so they win same-position collisions with the static in-scope
+# titles; the year-form alts in _TITLE_ALTS stay last.
+def _build_master(title_surfaces: tuple[str, ...] = ()) -> re.Pattern:
+    dyn = [
+        r"\s+".join(re.escape(w) for w in s.split()) for s in title_surfaces
+    ]
+    return re.compile(
+        r"(?P<title>\b(?:the\s+)?(?:" + "|".join(dyn + _TITLE_ALTS) + r")\b)"
+        r"|\b(?P<kw>sections?|regulations?|schedules?|parts?)\b"
+        r"|(?P<paren>\(\w+\))"
+        r"|\b(?P<num>\d+(?:[A-Z])?)\b"
+        r"|\b(?P<roman>[IVXLC]+)\b"
+        r"|\b(?P<conj>to|and|or)\b"
+        r"|[,;]",
+        re.IGNORECASE,
+    )
+
+
+_master_cache: dict[tuple[str, ...], re.Pattern] = {}
+
+
+def _get_master(title_surfaces: tuple[str, ...]) -> re.Pattern:
+    rx = _master_cache.get(title_surfaces)
+    if rx is None:
+        rx = _build_master(title_surfaces)
+        _master_cache[title_surfaces] = rx
+    return rx
 
 _KW_KIND = {
     "section": "section",
@@ -202,6 +221,25 @@ def _title_doc(matched: str) -> str | None:
         if rx.search(matched):
             return doc
     return None
+
+
+def _map_title(matched: str, title_map: dict[str, str] | None) -> str | None:
+    """Map a matched title span to a document.
+
+    The per-document ``title_map`` (normalised surface -> doc, built from the
+    citing document's own "X" means <title> definitions) is consulted first;
+    on a miss the leading "the " is retried without it; finally the static
+    _TITLE_TO_DOC table applies.
+    """
+    s = re.sub(r"\s+", " ", matched.lower()).strip()
+    if title_map:
+        if s in title_map:
+            return title_map[s]
+        if s.startswith("the "):
+            doc = title_map.get(s[4:])
+            if doc:
+                return doc
+    return _title_doc(matched)
 
 
 def _find_antecedents(text: str) -> list[tuple[int, str | None]]:
@@ -363,7 +401,11 @@ def _flush(
 
 
 def parse_text_citations(
-    text: str, *, doc_id: str, unit_id: str | None
+    text: str,
+    *,
+    doc_id: str,
+    unit_id: str | None,
+    title_map: dict[str, str] | None = None,
 ) -> list[dict]:
     """Extract citation mentions from one unit's text.
 
@@ -371,8 +413,13 @@ def parse_text_citations(
     targets (list of (document, id); empty when unresolved), doc. Relative
     references resolve against unit_id (the enclosing P1); when unit_id is
     None they come back with empty targets for the caller to log.
+    ``title_map`` maps the citing document's own short-title surfaces
+    (normalised, e.g. "the act") to in-scope documents.
     """
     mentions: list[dict] = []
+    master = _get_master(
+        tuple(sorted(title_map or {}, key=len, reverse=True))
+    )
     # Statute-title occurrences for "of that Act"-style anaphora resolution.
     antecedents = _find_antecedents(text)
 
@@ -393,7 +440,7 @@ def parse_text_citations(
     events: list[tuple[int, int, str, object]] = []
     for start, end, pat_name, m in rel_spans:
         events.append((start, end, "rel", (pat_name, m)))
-    for m in _MASTER_RE.finditer("".join(masked)):
+    for m in master.finditer("".join(masked)):
         events.append((m.start(), m.end(), "tok", m))
     events.sort(key=lambda e: e[0])
 
@@ -405,12 +452,16 @@ def parse_text_citations(
 
     def gap_breaks(prev_end: int, start: int) -> bool:
         gap = "".join(masked[prev_end:start])
+        if '"' in gap:
+            return True  # quoted text between tokens is not citation glue
         return any(w.lower() not in _GAP_OK_WORDS for w in _GAP_OK_RE.findall(gap))
 
     for start, end, typ, payload in events:
-        if state is not None and gap_breaks(pos, start):
-            _flush(state, doc_id, mentions, text, antecedents)
-            state = None
+        if gap_breaks(pos, start):
+            if state is not None:
+                _flush(state, doc_id, mentions, text, antecedents)
+                state = None
+            pending_title_doc = None
         pos = end
 
         if typ == "rel":
@@ -461,7 +512,8 @@ def parse_text_citations(
                     state["end"] = end
                     state["raw"] = text[state["raw_start"] : end]
                 else:
-                    doc = _title_doc(matched)  # "Part IX of the Administration Act"
+                    doc = _map_title(matched, title_map)
+                    # "Part IX of the Administration Act"
                     if doc:
                         state["doc"] = doc
                         state["title_attribution"] = True
@@ -485,8 +537,25 @@ def parse_text_citations(
             ):
                 pending_title_doc = doc_id  # self-reference
             else:
-                doc = _title_doc(matched)
+                doc = _map_title(matched, title_map)
                 if doc:
+                    # Standalone in-scope title mention: record it as a
+                    # doc_target line (stage1 files it under "doc_mention",
+                    # not as a broken citation) and let a following citation
+                    # keyword attribute to it.
+                    mentions.append(
+                        {
+                            "pattern": "title_mention",
+                            "kind": "title_mention",
+                            "raw": matched,
+                            "start": start,
+                            "end": end,
+                            "targets": [],
+                            "doc": None,
+                            "external": False,
+                            "doc_target": doc,
+                        }
+                    )
                     pending_title_doc = doc
             continue
 

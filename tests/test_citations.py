@@ -347,5 +347,71 @@ class TestYearFormTitles(unittest.TestCase):
         self.assertEqual(titles[0]["targets"], [])
 
 
+class TestDocTitleMap(unittest.TestCase):
+    """Overseer item 1: "the Act" must resolve through the citing document's
+    own short-title definitions ("the Act" means the Welfare Reform Act 2012
+    in uksi/2013/376), while other "X Act" titles stay external."""
+
+    def test_the_act_resolves_via_title_map(self):
+        text = "section 26(2)(a) of the Act shall not apply"
+        ms = parse_text_citations(
+            text,
+            doc_id="uksi/2013/376",
+            unit_id="regulation-26",
+            title_map={"the act": "ukpga/2012/5"},
+        )
+        self.assertEqual(len(ms), 1)
+        self.assertEqual(ms[0]["targets"], [("ukpga/2012/5", "section-26-2-a")])
+        self.assertFalse(ms[0]["external"])
+
+    def test_the_act_undefined_in_other_doc_defaults_to_citing(self):
+        # In ukpga/1992/4 "the Act" is not a defined short title; the mention
+        # keeps the default citing-document target (self-reference).
+        text = "section 26(2) of the Act shall not apply"
+        ms = parse_text_citations(
+            text,
+            doc_id="ukpga/1992/4",
+            unit_id="section-26",
+            title_map={"the administration act": "ukpga/1992/5"},
+        )
+        self.assertEqual(len(ms), 1)
+        self.assertEqual(ms[0]["targets"], [("ukpga/1992/4", "section-26-2")])
+
+    def test_other_act_titles_stay_external_with_dynamic_surface(self):
+        # "of the Immigration Act 1971": the word "Immigration" breaks the
+        # gap, the mention flushes before the title, and the out-of-scope
+        # window marks it external even though "the act" is a defined
+        # short title in the citing document.
+        text = ("payments under section 10 of the Immigration Act 1971 "
+                "shall not apply")
+        ms = parse_text_citations(
+            text,
+            doc_id="uksi/2013/376",
+            unit_id=None,
+            title_map={"the act": "ukpga/2012/5"},
+        )
+        self.assertEqual(len(ms), 1)
+        self.assertTrue(ms[0]["external"])
+        self.assertEqual(ms[0]["targets"], [])
+
+    def test_standalone_in_scope_title_is_doc_mention(self):
+        text = "The Welfare Reform Act 2012 makes provision for benefits."
+        ms = parse_text_citations(text, doc_id="uksi/2013/376", unit_id=None)
+        titles = [m for m in ms if m["kind"] == "title_mention"]
+        self.assertEqual(len(titles), 1)
+        self.assertEqual(titles[0]["doc_target"], "ukpga/2012/5")
+        self.assertFalse(titles[0]["external"])
+        self.assertEqual(titles[0]["targets"], [])
+
+    def test_straight_quote_breaks_citation(self):
+        # Derivations-table style: a quote in the gap must break the citation
+        # so tokens after a quoted gloss are not absorbed into it.
+        text = 'section 4 and " 5 of the Act'
+        ms = parse_text_citations(text, doc_id="ukpga/1992/4", unit_id=None)
+        self.assertTrue(ms)
+        for m in ms:
+            self.assertNotIn('"', m["raw"])
+
+
 if __name__ == "__main__":
     unittest.main()
