@@ -309,6 +309,50 @@ def run() -> int:
                         }
                     )
 
+    # ---- per-citation analysis artifact (consumed by stage 2) ----------------
+    citation_analysis: list[dict] = []
+    for rec in all_provisions:
+        for cite in rec["citations"]:
+            entry: dict = {
+                "citing": f"{rec['document']}#{rec['id']}",
+                "document": rec["document"],
+                "id": rec["id"],
+                "kind": cite["kind"],
+                "raw": cite["raw"],
+                "targets": [],
+                "via_stub": None,
+                "internal_missing": bool(cite.get("internal_missing")),
+                "external": False,
+            }
+            if cite["kind"] == "Reference":
+                uris = cite.get("target_uris") or []
+            else:
+                uris = [cite["target_uri"]] if cite.get("target_uri") else []
+            for u in uris:
+                target = uri_map.get(u)
+                if target is not None:
+                    entry["targets"].append(
+                        {
+                            "uri": u,
+                            "document": target["document"],
+                            "id": target["id"],
+                            "status": status_by_key[
+                                (target["document"], target["id"])
+                            ]["status"],
+                        }
+                    )
+                elif not u.startswith(DOC_ID_PREFIXES):
+                    entry["external"] = True
+            rt = cite.get("repealed_target")
+            if rt:
+                entry["via_stub"] = {
+                    "document": rt["document"],
+                    "id": rt["id"],
+                    "status": "repealed",
+                }
+            citation_analysis.append(entry)
+    write_jsonl(DATA_DIR / "citation_analysis.jsonl", citation_analysis)
+
     # ---- report -------------------------------------------------------------
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     report_path = OUT_DIR / "stage1_report.md"
